@@ -191,7 +191,7 @@ export class RequestHandler {
         }
 
         this.handleSuccessfulRequest(acc)
-        this.usageTracker.syncUsage(acc, auth)
+        void this.usageTracker.syncUsage(acc, auth)
 
         return await this.responseHandler.handleSdkSuccess(
           sdkResponse,

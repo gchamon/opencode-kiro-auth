@@ -207,23 +207,16 @@ describe('RequestHandler request loop: recovery-before-browser-auth wiring', () 
     const config = makeConfig()
 
     let oauthAuthorizeCalls = 0
-    const client = {
-      provider: {
-        oauth: {
-          authorize: async () => {
-            oauthAuthorizeCalls++
-          },
-          callback: async () => {}
-        }
-      },
-      tui: { showToast: async () => {} }
+    const reauth = async () => {
+      oauthAuthorizeCalls++
+      return true
     }
 
     const handler: any = new RequestHandler(
       accountManager as any,
       config,
       repository as any,
-      client
+      reauth
     )
     handler.tokenRefresher = {
       forceRefresh: async () => ({ account: staleAccount, success: false, changed: false })
