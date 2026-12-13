@@ -25,12 +25,10 @@ describe('model registry', () => {
   test('advertises a thinking companion for each effort-capable Claude model', () => {
     expect(thinkingIDs.sort()).toEqual(
       [
-        'claude-opus-4-5-thinking',
         'claude-opus-4-6-thinking',
         'claude-opus-4-7-thinking',
         'claude-opus-4-8-thinking',
         'claude-opus-5-thinking',
-        'claude-sonnet-4-5-thinking',
         'claude-sonnet-4-6-thinking',
         'claude-sonnet-5-thinking'
       ].sort()

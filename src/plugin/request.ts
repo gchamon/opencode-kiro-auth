@@ -315,7 +315,7 @@ export function transformToCodeWhisperer(
     nodeV = process.version.replace('v', '')
   const osN =
     osP === 'win32' ? `windows#${osR}` : osP === 'darwin' ? `macos#${osR}` : `${osP}#${osR}`
-  const ua = `aws-sdk-js/3.738.0 ua/2.1 os/${osN} lang/js md/nodejs#${nodeV} api/codewhisperer#3.738.0 m/E KiroIDE`
+  const ua = `aws-sdk-js/${KIRO_CONSTANTS.SDK_VERSION} ua/2.1 os/${osN} lang/js md/nodejs#${nodeV} api/codewhispererstreaming#1.0.0 m/E ${KIRO_CONSTANTS.USER_AGENT}`
   return {
     url: buildUrl(KIRO_CONSTANTS.BASE_URL, extractRegionFromArn(auth.profileArn) ?? auth.region),
     init: {
@@ -327,8 +327,9 @@ export function transformToCodeWhisperer(
         'amz-sdk-invocation-id': crypto.randomUUID(),
         'amz-sdk-request': 'attempt=1; max=1',
         'x-amzn-kiro-agent-mode': 'vibe',
-        'x-amz-user-agent': 'aws-sdk-js/3.738.0 KiroIDE',
+        'x-amz-user-agent': `aws-sdk-js/${KIRO_CONSTANTS.SDK_VERSION} ${KIRO_CONSTANTS.USER_AGENT}`,
         'user-agent': ua,
+        ...(auth.profileArn ? { 'x-amzn-kiro-profile-arn': auth.profileArn } : {}),
         Connection: 'close'
       },
       body: JSON.stringify(request)
