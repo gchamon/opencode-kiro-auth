@@ -1,5 +1,6 @@
 import { GenerateAssistantResponseCommand } from '@aws/codewhisperer-streaming-client'
 import type { AccountRepository } from '../../infrastructure/database/account-repository'
+import { discoverProfileArn } from '../../kiro/profiles'
 import type { AccountManager } from '../../plugin/accounts'
 import type { KiroConfig } from '../../plugin/config'
 import { isPermanentError } from '../../plugin/health'
@@ -16,8 +17,10 @@ import { ResponseHandler } from './response-handler'
 import { RetryStrategy } from './retry-strategy'
 
 type ToastFunction = (message: string, variant: 'info' | 'warning' | 'success' | 'error') => void
+type ReauthFunction = (showToast: ToastFunction) => Promise<boolean>
 
-const KIRO_API_PATTERN = /^(https?:\/\/)?q\.[a-z0-9-]+\.amazonaws\.com/
+const KIRO_API_PATTERN =
+  /^(https?:\/\/)?(q\.[a-z0-9-]+\.amazonaws\.com|runtime\.[a-z0-9-]+\.kiro\.dev)/
 const REAUTH_FAILURE_COOLDOWN_MS = 60000
 
 export class RequestHandler {
@@ -35,7 +38,7 @@ export class RequestHandler {
     private accountManager: AccountManager,
     private config: KiroConfig,
     private repository: AccountRepository,
-    private client?: any
+    private reauth?: ReauthFunction
   ) {
     this.accountSelector = new AccountSelector(accountManager, config, syncFromKiroCli, repository)
     this.tokenRefresher = new TokenRefresher(config, accountManager, syncFromKiroCli, repository)
@@ -145,6 +148,27 @@ export class RequestHandler {
       // a pre-refresh snapshot, so the SDK client always sends the token that
       // was just persisted, never a stale one from before refreshIfNeeded().
       acc = tokenResult.account
+
+      // Chat on the runtime plane requires a profile ARN. Older rows (and
+      // logins that happened before the move) may not have one, so discover
+      // and persist it once, then reuse it on later requests.
+      if (!acc.profileArn && acc.authMethod === 'idc') {
+        const discovered = await discoverProfileArn({
+          accessToken: acc.accessToken,
+          startUrl: acc.startUrl,
+          region: acc.region
+        }).catch(() => undefined)
+        if (discovered) {
+          acc.profileArn = discovered
+          this.repository.save(acc).catch((error) =>
+            logger.warn('Failed to persist discovered Kiro profile ARN', {
+              email: acc.email,
+              error: error instanceof Error ? error.message : String(error)
+            })
+          )
+        }
+      }
+
       const auth = this.accountManager.toAuthDetails(acc)
 
       const sdkPrep = this.prepareSdkRequest(init?.body, model, auth, think, budget, showToast)
@@ -167,7 +191,7 @@ export class RequestHandler {
         }
 
         this.handleSuccessfulRequest(acc)
-        this.usageTracker.syncUsage(acc, auth)
+        void this.usageTracker.syncUsage(acc, auth)
 
         return await this.responseHandler.handleSdkSuccess(
           sdkResponse,
@@ -367,8 +391,12 @@ export class RequestHandler {
     }
   }
 
+  setReauthHandler(reauth: ReauthFunction): void {
+    this.reauth = reauth
+  }
+
   private async triggerReauth(showToast: ToastFunction): Promise<boolean> {
-    if (!this.client) return false
+    if (!this.reauth) return false
 
     const cooldownRemaining = REAUTH_FAILURE_COOLDOWN_MS - (Date.now() - this.lastFailedReauthAt)
     if (cooldownRemaining > 0) {
@@ -392,17 +420,14 @@ export class RequestHandler {
   }
 
   private async performReauth(showToast: ToastFunction): Promise<boolean> {
+    if (!this.reauth) {
+      showToast('Kiro session expired. Sign in again from the auth dialog.', 'error')
+      return false
+    }
     try {
       showToast('Session expired. Re-authenticating...', 'warning')
-      await this.client.provider.oauth.authorize({
-        path: { id: 'kiro' },
-        body: { method: 0 }
-      })
-
-      await this.client.provider.oauth.callback({
-        path: { id: 'kiro' },
-        body: { method: 0 }
-      })
+      const completed = await this.reauth(showToast)
+      if (!completed) return false
 
       this.repository.invalidateCache()
       const accounts = await this.repository.findAll()

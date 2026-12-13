@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { hostname } from 'node:os'
 import { RegionSchema } from './plugin/config/schema'
 import type { KiroRegion } from './plugin/types'
 
@@ -35,15 +37,52 @@ export function extractRegionFromArn(arn: string | undefined): KiroRegion | unde
   return isValidRegion(region) ? (region as KiroRegion) : undefined
 }
 
+/**
+ * Kiro's client-version gate (enforced since 2026-11-09) rejects callers that
+ * identify as an old IDE. Keep the version current, and allow an override so
+ * the next gate doesn't need a plugin release.
+ *
+ * The machine id is the stable, non-reversible hash the IDE puts after the
+ * version.
+ */
+export const KIRO_IDE_VERSION = process.env.KIRO_IDE_VERSION?.trim() || '1.7.25'
+export const KIRO_MACHINE_ID = createHash('sha256').update(hostname()).digest('hex')
+export const KIRO_CLIENT_ID = `KiroIDE-${KIRO_IDE_VERSION}-${KIRO_MACHINE_ID}`
+
+/** Builder ID has no profile of its own; Kiro's own clients use this one. */
+export const KIRO_BUILDER_ID_PROFILE =
+  'arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX'
+
+const KIRO_SDK_VERSION = '3.972.0'
+
+/**
+ * Identity headers sent on every Kiro request. The versioned client id is
+ * what passes Kiro's client-version gate.
+ */
+export function kiroIdentityHeaders(): Record<string, string> {
+  const osName = process.platform === 'win32' ? 'windows' : process.platform
+  const ua =
+    `aws-sdk-js/${KIRO_SDK_VERSION} ua/2.1 os/${osName} lang/js ` +
+    `md/nodejs#${process.versions.node} api/codewhispererstreaming#1.0.0 m/E ${KIRO_CLIENT_ID}`
+  return {
+    'user-agent': ua,
+    'x-amz-user-agent': `aws-sdk-js/${KIRO_SDK_VERSION} ${KIRO_CLIENT_ID}`
+  }
+}
+
 export const KIRO_CONSTANTS = {
   REFRESH_URL: 'https://prod.{{region}}.auth.desktop.kiro.dev/refreshToken',
   REFRESH_IDC_URL: 'https://oidc.{{region}}.amazonaws.com/token',
-  BASE_URL: 'https://q.{{region}}.amazonaws.com/generateAssistantResponse',
+  // Chat traffic moved off the `q.*` data plane; the runtime plane serves
+  // generateAssistantResponse and InvokeMCP now.
+  BASE_URL: 'https://runtime.{{region}}.kiro.dev/generateAssistantResponse',
+  LEGACY_BASE_URL: 'https://q.{{region}}.amazonaws.com/generateAssistantResponse',
   USAGE_LIMITS_URL: 'https://q.{{region}}.amazonaws.com/getUsageLimits',
+  PROFILE_URL: 'https://management.{{region}}.kiro.dev/List-Available-Profiles',
   DEFAULT_REGION: 'us-east-1' as KiroRegion,
   AXIOS_TIMEOUT: 120000,
-  USER_AGENT: 'KiroIDE',
-  SDK_VERSION: '3.738.0',
+  USER_AGENT: KIRO_CLIENT_ID,
+  SDK_VERSION: KIRO_SDK_VERSION,
   SDK_VERSION_USAGE: '3.0.0',
   CHAT_TRIGGER_TYPE_MANUAL: 'MANUAL',
   ORIGIN_AI_EDITOR: 'AI_EDITOR'

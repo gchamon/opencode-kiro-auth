@@ -207,23 +207,16 @@ describe('RequestHandler request loop: recovery-before-browser-auth wiring', () 
     const config = makeConfig()
 
     let oauthAuthorizeCalls = 0
-    const client = {
-      provider: {
-        oauth: {
-          authorize: async () => {
-            oauthAuthorizeCalls++
-          },
-          callback: async () => {}
-        }
-      },
-      tui: { showToast: async () => {} }
+    const reauth = async () => {
+      oauthAuthorizeCalls++
+      return true
     }
 
     const handler: any = new RequestHandler(
       accountManager as any,
       config,
       repository as any,
-      client
+      reauth
     )
     handler.tokenRefresher = {
       forceRefresh: async () => ({ account: staleAccount, success: false, changed: false })
@@ -255,25 +248,12 @@ describe('RequestHandler request loop: recovery-before-browser-auth wiring', () 
     const repository = makeRepository([staleAccount])
     const config = makeConfig()
 
-    let oauthAuthorizeCalls = 0
-    const client = {
-      provider: {
-        oauth: {
-          authorize: async () => {
-            oauthAuthorizeCalls++
-          },
-          callback: async () => {}
-        }
-      },
-      tui: { showToast: async () => {} }
-    }
-
-    const handler: any = new RequestHandler(
-      accountManager as any,
-      config,
-      repository as any,
-      client
-    )
+    let reauthCalls = 0
+    const handler: any = new RequestHandler(accountManager as any, config, repository as any)
+    handler.setReauthHandler(async () => {
+      reauthCalls++
+      return false
+    })
     handler.tokenRefresher = {
       forceRefresh: async () => ({ account: staleAccount, success: false, changed: false })
     }
@@ -286,6 +266,6 @@ describe('RequestHandler request loop: recovery-before-browser-auth wiring', () 
       )
     ).rejects.toThrow()
 
-    expect(oauthAuthorizeCalls).toBe(1)
+    expect(reauthCalls).toBe(1)
   })
 })

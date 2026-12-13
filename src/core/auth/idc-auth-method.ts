@@ -1,27 +1,13 @@
-import type { AuthOuathResult } from '@opencode-ai/plugin'
-import { execFile } from 'node:child_process'
 import { extractRegionFromArn, normalizeRegion } from '../../constants.js'
 import type { AccountRepository } from '../../infrastructure/database/account-repository.js'
 import { authorizeKiroIDC, pollKiroIDCToken } from '../../kiro/oauth-idc.js'
+import { discoverProfileArn } from '../../kiro/profiles.js'
 import { createDeterministicAccountId } from '../../plugin/accounts.js'
 import * as logger from '../../plugin/logger.js'
 import { makePlaceholderEmail } from '../../plugin/sync/kiro-cli-parser.js'
 import { readActiveProfileArnFromKiroCli } from '../../plugin/sync/kiro-cli-profile.js'
 import type { KiroRegion, ManagedAccount } from '../../plugin/types.js'
 import { fetchUsageLimits } from '../../plugin/usage.js'
-
-const openBrowser = (url: string) => {
-  const platform = process.platform
-  const [bin, ...args] =
-    platform === 'win32'
-      ? ['cmd', '/c', 'start', '', url]
-      : platform === 'darwin'
-        ? ['open', url]
-        : ['xdg-open', url]
-  execFile(bin!, args, (error) => {
-    if (error) logger.warn(`Browser error: ${error.message}`)
-  })
-}
 
 function normalizeStartUrl(raw: string | undefined): string | undefined {
   if (!raw) return undefined
@@ -49,6 +35,15 @@ function buildDeviceUrl(startUrl: string, userCode: string): string {
   return url.toString()
 }
 
+export interface IdcAuthorization {
+  /** Verification URL the user must open. */
+  url: string
+  /** Short human-readable instructions, including the device code. */
+  instructions: string
+  /** Settles with the saved account once the device-code poll succeeds. */
+  account: Promise<ManagedAccount>
+}
+
 export class IdcAuthMethod {
   constructor(
     private config: any,
@@ -56,7 +51,15 @@ export class IdcAuthMethod {
     private accountManager: any
   ) {}
 
-  async authorize(inputs?: Record<string, string>): Promise<AuthOuathResult> {
+  /**
+   * Start a device-code login and return the URL to show the user plus a
+   * promise that settles with the account once AWS issues the token.
+   *
+   * The V2 integration layer wants a `Promise<Credential.OAuth>`; keeping the
+   * account here lets both the V1-era callers and the V2 adapter share one
+   * implementation without a second repository lookup.
+   */
+  async authorizeAccount(inputs?: Record<string, string>): Promise<IdcAuthorization> {
     const configuredServiceRegion: KiroRegion = this.config.default_region
     const invokedWithoutPrompts = !inputs || Object.keys(inputs).length === 0
 
@@ -87,112 +90,117 @@ export class IdcAuthMethod {
       ? buildDeviceUrl(startUrl, auth.userCode)
       : auth.verificationUriComplete || auth.verificationUrl
 
-    // Open the *AWS* verification page directly (no local web server).
-    openBrowser(verificationUrl)
+    const account = (async (): Promise<ManagedAccount> => {
+      try {
+        // Step 2: poll until token is issued (standard device-code flow)
+        const token = await pollKiroIDCToken(
+          auth.clientId,
+          auth.clientSecret,
+          auth.deviceCode,
+          auth.interval,
+          auth.expiresIn,
+          oidcRegion
+        )
+
+        const configuredProfile =
+          inputs?.profile_arn?.trim() || configuredProfileArn || readActiveProfileArnFromKiroCli()
+        const profileArn =
+          configuredProfile ||
+          (await discoverProfileArn({
+            accessToken: token.accessToken,
+            startUrl,
+            region: configuredServiceRegion
+          }))
+        const serviceRegion = extractRegionFromArn(profileArn) || configuredServiceRegion
+        let usage: any = { usedCount: 0, limitCount: 0, email: undefined }
+        try {
+          usage = await fetchUsageLimits({
+            refresh: '',
+            access: token.accessToken,
+            expires: token.expiresAt,
+            authMethod: 'idc',
+            region: serviceRegion,
+            clientId: token.clientId,
+            clientSecret: token.clientSecret,
+            profileArn
+          })
+        } catch (e) {
+          logger.warn('fetchUsageLimits failed during auth', {
+            error: e instanceof Error ? e.message : String(e)
+          })
+          if (startUrl && !profileArn) {
+            throw new Error(
+              `Missing profile ARN for IAM Identity Center. Set "idc_profile_arn" in ~/.config/opencode/kiro.json, or run "kiro-cli profile" once so it can be auto-detected. Original error: ${
+                e instanceof Error ? e.message : String(e)
+              }`
+            )
+          }
+          const errMsg = e instanceof Error ? e.message : String(e)
+          if (errMsg.includes('FEATURE_NOT_SUPPORTED')) {
+            logger.warn('fetchUsageLimits returned FEATURE_NOT_SUPPORTED; skipping usage check', {
+              serviceRegion,
+              profileArn
+            })
+            usage = {
+              usedCount: 0,
+              limitCount: 0,
+              email: undefined
+            }
+          } else {
+            throw e
+          }
+        }
+
+        if (!usage.email) {
+          try {
+            const tokenParts = token.accessToken.split('.')
+            if (tokenParts.length === 3 && tokenParts[1]) {
+              const payload = JSON.parse(Buffer.from(tokenParts[1], 'base64').toString())
+              usage.email = payload.email || payload.sub
+            }
+          } catch {}
+        }
+
+        const email =
+          usage.email || makePlaceholderEmail('idc', serviceRegion, token.clientId, profileArn)
+        const id = createDeterministicAccountId(email, 'idc', token.clientId, profileArn)
+        const acc: ManagedAccount = {
+          id,
+          email,
+          authMethod: 'idc',
+          region: serviceRegion,
+          oidcRegion: oidcRegion,
+          clientId: token.clientId,
+          clientSecret: token.clientSecret,
+          profileArn,
+          startUrl: startUrl || undefined,
+          refreshToken: token.refreshToken,
+          accessToken: token.accessToken,
+          expiresAt: token.expiresAt,
+          rateLimitResetTime: 0,
+          isHealthy: true,
+          failCount: 0,
+          usedCount: usage.usedCount,
+          limitCount: usage.limitCount
+        }
+
+        await this.repository.save(acc)
+        this.accountManager?.addAccount?.(acc)
+
+        return acc
+      } catch (e: any) {
+        const err = e instanceof Error ? e : new Error(String(e))
+        logger.error('IDC auth callback failed', err)
+        throw new Error(
+          `IDC authorization failed: ${err.message}. Check ~/.config/opencode/kiro-logs/plugin.log for details. If this is an Identity Center account, ensure you have selected an AWS Q Developer/CodeWhisperer profile (try: kiro-cli profile).`
+        )
+      }
+    })()
 
     return {
       url: verificationUrl,
       instructions: `Open the verification URL and complete sign-in.\nCode: ${auth.userCode}`,
-      method: 'auto',
-      callback: async (): Promise<{ type: 'success'; key: string } | { type: 'failed' }> => {
-        try {
-          // Step 2: poll until token is issued (standard device-code flow)
-          const token = await pollKiroIDCToken(
-            auth.clientId,
-            auth.clientSecret,
-            auth.deviceCode,
-            auth.interval,
-            auth.expiresIn,
-            oidcRegion
-          )
-
-          const profileArn =
-            inputs?.profile_arn?.trim() || configuredProfileArn || readActiveProfileArnFromKiroCli()
-          const serviceRegion = extractRegionFromArn(profileArn) || configuredServiceRegion
-          let usage: any = { usedCount: 0, limitCount: 0, email: undefined }
-          try {
-            usage = await fetchUsageLimits({
-              refresh: '',
-              access: token.accessToken,
-              expires: token.expiresAt,
-              authMethod: 'idc',
-              region: serviceRegion,
-              clientId: token.clientId,
-              clientSecret: token.clientSecret,
-              profileArn
-            })
-          } catch (e) {
-            logger.warn('fetchUsageLimits failed during auth', {
-              error: e instanceof Error ? e.message : String(e)
-            })
-            if (startUrl && !profileArn) {
-              throw new Error(
-                `Missing profile ARN for IAM Identity Center. Set "idc_profile_arn" in ~/.config/opencode/kiro.json, or run "kiro-cli profile" once so it can be auto-detected. Original error: ${
-                  e instanceof Error ? e.message : String(e)
-                }`
-              )
-            }
-            const errMsg = e instanceof Error ? e.message : String(e)
-            if (errMsg.includes('FEATURE_NOT_SUPPORTED')) {
-              logger.warn('fetchUsageLimits returned FEATURE_NOT_SUPPORTED; skipping usage check', {
-                serviceRegion,
-                profileArn
-              })
-              usage = {
-                usedCount: 0,
-                limitCount: 0,
-                email: undefined
-              }
-            } else {
-              throw e
-            }
-          }
-
-          if (!usage.email) {
-            try {
-              const tokenParts = token.accessToken.split('.')
-              if (tokenParts.length === 3 && tokenParts[1]) {
-                const payload = JSON.parse(Buffer.from(tokenParts[1], 'base64').toString())
-                usage.email = payload.email || payload.sub
-              }
-            } catch {}
-          }
-
-          const email =
-            usage.email || makePlaceholderEmail('idc', serviceRegion, token.clientId, profileArn)
-          const id = createDeterministicAccountId(email, 'idc', token.clientId, profileArn)
-          const acc: ManagedAccount = {
-            id,
-            email,
-            authMethod: 'idc',
-            region: serviceRegion,
-            oidcRegion: oidcRegion,
-            clientId: token.clientId,
-            clientSecret: token.clientSecret,
-            profileArn,
-            startUrl: startUrl || undefined,
-            refreshToken: token.refreshToken,
-            accessToken: token.accessToken,
-            expiresAt: token.expiresAt,
-            rateLimitResetTime: 0,
-            isHealthy: true,
-            failCount: 0,
-            usedCount: usage.usedCount,
-            limitCount: usage.limitCount
-          }
-
-          await this.repository.save(acc)
-          this.accountManager?.addAccount?.(acc)
-
-          return { type: 'success', key: token.accessToken }
-        } catch (e: any) {
-          const err = e instanceof Error ? e : new Error(String(e))
-          logger.error('IDC auth callback failed', err)
-          throw new Error(
-            `IDC authorization failed: ${err.message}. Check ~/.config/opencode/kiro-logs/plugin.log for details. If this is an Identity Center account, ensure you have selected an AWS Q Developer/CodeWhisperer profile (try: kiro-cli profile).`
-          )
-        }
-      }
+      account
     }
   }
 }

@@ -37,13 +37,14 @@ const XHIGH_CAPABLE_MODELS = new Set([
 /**
  * Models that support the 4-value effort enum (no xhigh).
  * xhigh requests on these models are clamped to max.
+ *
+ * Kiro's runtime rejects `additionalModelRequestFields` on the 4.5 models
+ * (`REQUEST_BODY_INVALID`), so they are intentionally absent: their thinking
+ * companions are not advertised either.
  */
 const EFFORT_CAPABLE_MODELS = new Set([
-  'claude-opus-4.5',
   'claude-opus-4.6',
   'claude-opus-4.6-1m',
-  'claude-sonnet-4.5',
-  'claude-sonnet-4.5-1m',
   'claude-sonnet-4.6',
   'claude-sonnet-4.6-1m',
   ...XHIGH_CAPABLE_MODELS

@@ -1,25 +1,29 @@
-import { tool } from '@opencode-ai/plugin'
+import type { Plugin } from '@opencode/plugin'
 import { KIRO_CONSTANTS } from './constants.js'
 import { AuthHandler } from './core/auth/auth-handler.js'
+import { IdcAuthMethod } from './core/auth/idc-auth-method.js'
 import { RequestHandler } from './core/request/request-handler.js'
 import { AccountCache } from './infrastructure/database/account-cache.js'
 import { AccountRepository } from './infrastructure/database/account-repository.js'
+import { buildIntegrationMethodRegistrations } from './plugin-v2/auth.js'
+import { buildModelInfos } from './plugin-v2/models.js'
 import { AccountManager } from './plugin/accounts.js'
-import { bootstrapAuthIfNeeded } from './plugin/auth-bootstrap.js'
 import { loadConfig } from './plugin/config/index.js'
-import { buildModelRegistry } from './plugin/model-registry.js'
+import * as logger from './plugin/logger.js'
 import { formatWebSearchResults, kiroWebSearch } from './plugin/web-search.js'
 
-type ToastFunction = (message: string, variant: string) => void
+type ToastFunction = (message: string, variant: 'info' | 'warning' | 'success' | 'error') => void
 
 const KIRO_PROVIDER_ID = 'kiro'
 
-// Register Kiro's server-side web search as a custom tool, when enabled and the
-// active account is Pro (has a profileArn). Returns an empty object otherwise so
-// nothing is advertised to the model on free accounts.
-//
-// The description is adapted from Kiro's own web_search tool spec so the model
-// gets the same guidance on when to search and how to attribute results.
+/**
+ * Register Kiro's server-side web search as a custom tool, when enabled and the
+ * current account is Pro (has a profileArn). Returns nothing otherwise so the
+ * tool is not advertised to the model on free accounts.
+ *
+ * The description is adapted from Kiro's own web_search tool spec so the model
+ * gets the same guidance on when to search and how to attribute results.
+ */
 const WEB_SEARCH_DESCRIPTION = `Search the web using Kiro's built-in search engine. Returns titles, URLs, snippets, domains, and publish dates for a query. Billed as Kiro credits.
 
 ## When to Use
@@ -41,117 +45,185 @@ const WEB_SEARCH_DESCRIPTION = `Search the web using Kiro's built-in search engi
 - ALWAYS cite sources with inline links in the format [description](url).
 - Paraphrase and summarize; do not reproduce more than ~30 consecutive words verbatim from any single source. Preserve factual accuracy while condensing.`
 
-function buildTools(config: any, accountManager: AccountManager): Record<string, any> {
-  if (!config.web_search_enabled) return {}
-  const account = accountManager.getCurrentOrNext()
-  if (!account?.profileArn) return {}
+const WEB_SEARCH_INPUT = {
+  type: 'object',
+  properties: {
+    query: {
+      type: 'string',
+      description: 'The search query. Must be 200 characters or fewer.'
+    }
+  },
+  required: ['query'],
+  additionalProperties: false
+} as const
 
-  return {
-    kiro_web_search: tool({
-      description: WEB_SEARCH_DESCRIPTION,
-      args: {
-        query: tool.schema.string().describe('The search query. Must be 200 characters or fewer.')
-      },
-      async execute(args: { query: string }) {
-        try {
-          const results = await kiroWebSearch(accountManager, args.query)
-          return formatWebSearchResults(results)
-        } catch (e) {
-          return `Web search failed: ${e instanceof Error ? e.message : String(e)}`
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/**
+ * V2 setup entrypoint.
+ *
+ * OpenCode calls this once after loading the plugin module and owns the
+ * returned cleanup. Registrations made through the context domains are scoped
+ * to the plugin, so the port only has to tear down its own background work.
+ */
+export const createKiroPlugin = (id: string) => async (ctx: Plugin.Context) => {
+  const directory = ctx.location.directory
+  const config = loadConfig(directory)
+
+  // V2 has no TUI toast API on the plugin context. Keep the same messages and
+  // severities in the plugin log so request/account diagnostics are not lost.
+  const showToast: ToastFunction = (message, variant) => {
+    logger.log(`[${variant}] ${message}`)
+  }
+
+  const cache = new AccountCache(60000)
+  const repository = new AccountRepository(cache)
+
+  const authHandler = new AuthHandler(config, repository)
+  const accountManager = await AccountManager.loadFromDisk(config.account_selection_strategy)
+  authHandler.setAccountManager(accountManager)
+
+  const requestHandler = new RequestHandler(accountManager, config, repository)
+  const idcMethod = new IdcAuthMethod(config, repository, accountManager)
+  const baseURL = KIRO_CONSTANTS.BASE_URL.replace('/generateAssistantResponse', '').replace(
+    '{{region}}',
+    config.default_region || 'us-east-1'
+  )
+
+  // Import accounts from kiro-cli and refresh usage in the background. Nothing
+  // in the request path should wait for either.
+  void authHandler.initialize(showToast).catch((error) => {
+    logger.warn('Kiro auth initialization failed', {
+      error: error instanceof Error ? error.message : String(error)
+    })
+  })
+
+  const models = buildModelInfos(id)
+
+  await ctx.provider.transform((provider) => {
+    provider.add({
+      info: {
+        id,
+        name: 'Kiro',
+        // Always available: authentication is optional until the first request,
+        // and the sqlite account store decides which account serves it.
+        activation: 'enabled',
+        package: '@opencode/ai/providers/openai-compatible',
+        integrationID: id,
+        settings: {
+          baseURL,
+          provider: id,
+          apiKey: ''
+        }
+      } as any,
+      models: models as any
+    })
+  })
+
+  const methods = buildIntegrationMethodRegistrations(id, idcMethod, config)
+  await ctx.integration.transform((integration) => {
+    integration.update(id, (ref) => {
+      ref.name = 'Kiro'
+    })
+    for (const method of methods) integration.method.update(method as any)
+  })
+
+  await ctx.session.hook(
+    'http.request',
+    async (event) => {
+      const request = event.request
+      if (
+        !/^(https?:\/\/)?(q\.[a-z0-9-]+\.amazonaws\.com|runtime\.[a-z0-9-]+\.kiro\.dev)/.test(
+          request.url
+        )
+      )
+        return
+
+      const body = await request.text()
+      const response = await requestHandler.handle(
+        request.url,
+        {
+          method: request.method,
+          headers: Object.fromEntries(request.headers as any),
+          ...(body ? { body } : {})
+        },
+        showToast
+      )
+      event.response = response
+    },
+    { providerID: id }
+  )
+
+  // OpenCode refreshes stored OAuth credentials on demand. The plugin's sqlite
+  // store rotates tokens itself, but a deliberately expired session still needs
+  // the device-code flow, so expose it to the request handler's reauth path.
+  requestHandler.setReauthHandler(async (toast) => {
+    try {
+      const connect = await ctx.integration.oauth.connect({
+        integrationID: id,
+        methodID: 'idc'
+      })
+      const attempt = connect.data
+      toast(`Kiro sign-in required: ${attempt.url}`, 'warning')
+
+      const deadline = attempt.time?.expires ?? Date.now() + 5 * 60 * 1000
+      while (Date.now() < deadline) {
+        await sleep(2000)
+        const status = await ctx.integration.oauth.status({
+          integrationID: id,
+          attemptID: attempt.attemptID
+        })
+        switch (status.data.status) {
+          case 'complete':
+            return true
+          case 'failed':
+            logger.warn('Kiro re-authentication failed', { message: status.data.message })
+            return false
+          case 'expired':
+            return false
+          case 'pending':
+            break
         }
       }
-    })
-  }
-}
 
-export const createKiroPlugin =
-  (id: string) =>
-  async ({ client, directory }: any) => {
-    const config = loadConfig(directory)
-
-    const showToast: ToastFunction = (message: string, variant: string) => {
-      client.tui.showToast({ body: { message, variant } }).catch(() => {})
+      await ctx.integration.oauth
+        .cancel({ integrationID: id, attemptID: attempt.attemptID })
+        .catch(() => {})
+      return false
+    } catch (error) {
+      logger.error(
+        'Kiro re-authentication failed',
+        error instanceof Error ? error : new Error(String(error))
+      )
+      return false
     }
+  })
 
-    const cache = new AccountCache(60000)
-    const repository = new AccountRepository(cache)
-
-    const authHandler = new AuthHandler(config, repository)
-    const accountManager = await AccountManager.loadFromDisk(config.account_selection_strategy)
-    authHandler.setAccountManager(accountManager)
-
-    const requestHandler = new RequestHandler(accountManager, config, repository, client)
-
-    // Compute the base URL once so both the config hook and auth loader use the same value
-    const baseURL = KIRO_CONSTANTS.BASE_URL.replace('/generateAssistantResponse', '').replace(
-      '{{region}}',
-      config.default_region || 'us-east-1'
-    )
-
-    return {
-      config: async (input: any) => {
-        // Ensure there's an auth entry so OpenCode calls the loader on startup.
-        // This is a no-op if the entry already exists.
-        bootstrapAuthIfNeeded(id)
-
-        if (!input.provider) input.provider = {}
-        if (!input.provider[id]) input.provider[id] = {}
-        // Always set npm and api — these must be present regardless of whether
-        // the user has already defined the provider in their opencode.json.
-        input.provider[id].npm = '@ai-sdk/openai-compatible'
-        // Set the base URL at the provider level. OpenCode reads provider.api as
-        // model.api.url, which resolveSDK() uses to construct the endpoint URL.
-        // Only set if not already overridden by the user.
-        if (!input.provider[id].api) {
-          input.provider[id].api = baseURL
-        }
-        if (!input.provider[id].models) {
-          input.provider[id].models = buildModelRegistry()
-        }
-      },
-      auth: {
-        provider: id,
-        loader: async (getAuth: any) => {
-          await getAuth()
-          await authHandler.initialize(showToast as any)
-
-          return {
-            apiKey: '',
-            // Provide baseURL explicitly so the @ai-sdk/openai-compatible provider
-            // always has a valid URL. The custom fetch below intercepts all Kiro
-            // API calls, so this value is only used for URL construction.
-            baseURL,
-            fetch: (input: any, init?: any) => requestHandler.handle(input, init, showToast)
-          }
-        },
-        methods: authHandler.getMethods()
-      },
-      provider: {
-        id,
-        models: async (provider: any) => {
-          const models = provider?.models || {}
-          const normalized: Record<string, any> = {}
-
-          for (const [modelID, model] of Object.entries(models)) {
-            const modelInfo = model as any
-            normalized[modelID] = {
-              ...modelInfo,
-              api: {
-                ...(modelInfo.api || {}),
-                npm: '@ai-sdk/openai-compatible',
-                // Ensure url is always set. modelInfo.api.url should already be
-                // populated from the config hook's provider.api field, but we
-                // set it explicitly as a fallback for any edge cases.
-                url: modelInfo.api?.url || baseURL
+  if (config.web_search_enabled) {
+    const account = accountManager.getCurrentOrNext()
+    if (account?.profileArn) {
+      await ctx.tool.transform((tool) => {
+        tool.add({
+          name: 'kiro_web_search',
+          description: WEB_SEARCH_DESCRIPTION,
+          input: WEB_SEARCH_INPUT as any,
+          execute: async (args: { query: string }) => {
+            try {
+              const results = await kiroWebSearch(accountManager, args.query)
+              return { content: formatWebSearchResults(results) }
+            } catch (error) {
+              return {
+                content: `Web search failed: ${error instanceof Error ? error.message : String(error)}`
               }
             }
           }
-
-          return normalized
-        }
-      },
-      tool: buildTools(config, accountManager)
+        } as any)
+      })
     }
   }
+}
 
-export const KiroOAuthPlugin = createKiroPlugin(KIRO_PROVIDER_ID)
+export const kiroPlugin = {
+  id: KIRO_PROVIDER_ID,
+  setup: createKiroPlugin(KIRO_PROVIDER_ID)
+} satisfies Plugin.Plugin
